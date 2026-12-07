@@ -2,106 +2,84 @@
 
 # audiotheker 🎶
 
-<!-- TABLE OF CONTENTS -->
-<details>
-  <summary>Table of Contents</summary>
-  <ol>
-    <li><a href="#about-the-project">About The Project</a></li>
-    <li>
-      <a href="#getting-started">Getting Started</a>
-      <ul>
-        <li><a href="#installation">Installation</a></li>
-      </ul>
-    </li>
-    <li><a href="#usage">Usage</a></li>
-   <li><a href="#license">License</a></li>
-  </ol>
-</details>
+`audiotheker` downloads all episodes of a program/collection or an individual episode from the **ARD Audiothek** (`ardaudiothek.de`) and **ARD Sounds** (`ardsounds.de`) via the official [ARD Audiothek GraphQL API](https://api.ardaudiothek.de/docs/#/GraphQL).
 
+> **Fork Enhancements (`Snikeman-hub/audiotheker`):**
+> - Supports both `ardaudiothek.de` (numeric IDs) and `ardsounds.de` (`urn:ard:...` IDs)
+> - Full GraphQL pagination (no 100-episode limit)
+> - `--audiobookshelf` (`-a`) mode: creates per-episode subfolders, downloads `cover.jpg`, writes ID3v2.3 tags (`TIT2`, `TALB`, `TPE1`/`TPE2`, `TCON`, `TLAN`, embedded cover), and skips already downloaded files
 
-<!-- ABOUT THE PROJECT -->
-## About The Project
+---
 
-`audiotheker` allows downloading all episodes of a program/collection or an individual episode in the [ARD Audiothek](https://www.ardaudiothek.de/). It queries the official [GraphQL API](https://api.ardaudiothek.de/docs/#/GraphQL) to gather the download URLs.
+## Features
 
-<p align="right">(<a href="#top">back to top</a>)</p>
+- **Programs, Collections & Single Episodes:** Works with `/sendung/...`, `/sammlung/...`, and `/episode/...` URLs from both `ardaudiothek.de` and `ardsounds.de`.
+- **Full Series Downloads:** Automatically paginates through all episodes (`pageInfo` / `offset`).
+- **Audiobookshelf-Ready (`--audiobookshelf` / `-a`):**
+  - Organizes downloads into `<target>/<Program>/<Episode>/<Episode>.mp3`
+  - Downloads the 1:1 show cover as `cover.jpg` into both program and episode folders
+  - Writes UTF-8 ID3v2.3 tags and embeds the cover art
+  - Atomic writes (`.tmp` → `.mp3`) and automatic resume/skip for existing files (> 1 MB)
 
+---
 
-<!-- GETTING STARTED -->
-## Getting Started
+## Installation
 
 ### Prerequisites
+- **Go 1.22+** (to build the binary), **or**
+- **Docker**
 
-`Go` is required to build the binary **OR** `Docker` can be used to build an image and run a container.
+### Build Binary
+```sh
+git clone https://github.com/Snikeman-hub/audiotheker.git
+cd audiotheker
+git checkout feat/audiobookshelf-mode
+make bin
+```
 
-* Go 1.16 or newer
+### Build Docker Image
+```sh
+git clone https://github.com/Snikeman-hub/audiotheker.git
+cd audiotheker
+git checkout feat/audiobookshelf-mode
+docker build -f Dockerfile.amd64 -t audiotheker:abs .
+```
 
-**OR**
-* Docker 
+---
 
-### Installation
-
-#### Building
-
-1. Clone the repo
-   ```sh
-   $ git clone git@github.com:fbngrmr/audiotheker.git
-   ```
-2. Change directory
-   ```sh
-   $ cd audiotheker
-   ```
-3. Build 
-   ```sh
-   $ make bin
-   ```
-
-#### Docker
-
-1. Clone the repo
-   ```sh
-   $ git clone git@github.com:fbngrmr/audiotheker.git
-   ```
-2. Change directory
-   ```sh
-   $ cd audiotheker
-   ```
-3. Build `Docker` image from `Dockerfile`
-   ```sh
-   $ docker build -f Dockerfile.amd64 -t audiotheker:0.2.0 .
-   ```
-
-<p align="right">(<a href="#top">back to top</a>)</p>
-
-
-<!-- USAGE EXAMPLES -->
 ## Usage
 
-Copy the URL to a program, collection, or an individual episode from your browser and provide the URL and a target directory to the binary or a Docker container.
-
-### Built binary
-
+### Standard Mode (flat folder)
 ```sh
-$ ./build/audiotheker download \
-   "https://www.ardaudiothek.de/sendung/j-r-r-tolkien-der-herr-der-ringe-fantasy-hoerspiel-klassiker/12197351/" \
-   PATH/TO/YOUR/DOWNLOADS
+./build/audiotheker download \
+  "https://www.ardsounds.de/sendung/urn:ard:show:8103e24c954e0404/" \
+  /path/to/downloads
 ```
 
-### Docker
+### Audiobookshelf Mode (recommended for Hörspiele / Audiobooks)
 ```sh
-$ docker run \
-   --rm \
-   --user $(id -u):$(id -g) \
-   -v PATH/TO/YOUR/DOWNLOADS:/download \
-   audiotheker:0.2.0 download \
-   "https://www.ardaudiothek.de/sendung/j-r-r-tolkien-der-herr-der-ringe-fantasy-hoerspiel-klassiker/12197351/" \
-   /download
+# Binary
+./build/audiotheker download --audiobookshelf --author "Michael Koser" \
+  "https://www.ardsounds.de/sendung/urn:ard:show:8103e24c954e0404/" \
+  /path/to/audiobooks
+
+# Docker
+docker run --rm --user $(id -u):$(id -g) \
+  -v /path/to/audiobooks:/download \
+  audiotheker:abs download --audiobookshelf \
+  "https://www.ardsounds.de/sendung/urn:ard:show:8103e24c954e0404/" \
+  /download
 ```
 
-<p align="right">(<a href="#top">back to top</a>)</p>
+### Flags
+| Flag | Short | Description |
+| --- | --- | --- |
+| `--audiobookshelf` | `-a` | Organize into `<Program>/<Episode>/` folders with `cover.jpg` and ID3v2.3 tags |
+| `--author <name>` | | Override ID3 artist/author tag (`TPE1`/`TPE2`) in Audiobookshelf mode |
 
-<!-- License -->
+---
+
 ## License
-`audiotheker` is distributed under Apache-2.0. See LICENSE.
 
-<p align="right">(<a href="#top">back to top</a>)</p>
+Distributed under the Apache-2.0 License. See `LICENSE` for more information.
+Original project by [fbngrmr/audiotheker](https://github.com/fbngrmr/audiotheker).
