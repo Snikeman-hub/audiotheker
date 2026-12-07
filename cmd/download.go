@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/bogem/id3v2/v2"
 	"github.com/hasura/go-graphql-client"
 	"github.com/spf13/cobra"
 )
@@ -28,11 +29,20 @@ const (
 )
 
 type File struct {
-	url      string
-	fileName string
+	url          string
+	fileName     string
+	programTitle string
+	episodeTitle string
+	coverURL     string
 }
 
+var (
+	audiobookshelfMode bool
+	authorOverride     string
+)
+
 var nonAlphanumericRegex = regexp.MustCompile(`[^a-zA-Z0-9 äÄöÖüÜ\-\_]+`)
+var unsafePathRegex = regexp.MustCompile(`[<>:"\\|?*]+`)
 
 var (
 	programPattern    = regexp.MustCompile(`^https:\/\/(?:www\.)?(?:ardaudiothek|ardsounds)\.de\/sendung\/(?:.*\/)?(urn:ard:[a-zA-Z0-9:_-]+|\d+)$`)
@@ -45,31 +55,152 @@ func toFileName(episodeTitle string, programTitle string) string {
 	return strings.Replace(nonAlphanumericRegex.ReplaceAllString(strings.Replace(value, "/", "_", -1), ""), " ", "_", -1)
 }
 
-func downloadFile(file File, targetDirectory string) (err error) {
-	fileExtension := filepath.Ext(path.Base(file.url))
-	filePath := filepath.Join(targetDirectory, file.fileName+fileExtension)
+func sanitizePathSegment(name string) string {
+	name = strings.ReplaceAll(name, "/", "-")
+	name = unsafePathRegex.ReplaceAllString(name, "")
+	name = strings.Join(strings.Fields(name), " ")
+	return strings.TrimSpace(name)
+}
 
-	out, createFileErr := os.Create(filePath)
+func resolveCoverURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	return strings.ReplaceAll(raw, "{width}", "1024")
+}
+
+func fetchBytes(url string) ([]byte, error) {
+	resp, err := http.Get(url)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Bad HTTP status: %s", resp.Status)
+	}
+	return io.ReadAll(resp.Body)
+}
+
+func tagMP3(mp3Path string, file File, coverBytes []byte) error {
+	tag, err := id3v2.Open(mp3Path, id3v2.Options{Parse: true})
+	if err != nil {
+		return err
+	}
+	defer tag.Close()
+
+	tag.SetDefaultEncoding(id3v2.EncodingUTF8)
+	tag.SetTitle(file.episodeTitle)
+	tag.SetAlbum(file.programTitle)
+
+	artist := file.programTitle
+	if authorOverride != "" {
+		artist = authorOverride
+	}
+	tag.SetArtist(artist)
+	tag.AddTextFrame("TPE2", id3v2.EncodingUTF8, artist)
+	tag.SetGenre("Hörspiel")
+	tag.AddTextFrame("TLAN", id3v2.EncodingUTF8, "DEU")
+
+	if len(coverBytes) > 0 {
+		tag.DeleteFrames("APIC")
+		tag.AddAttachedPicture(id3v2.PictureFrame{
+			Encoding:    id3v2.EncodingUTF8,
+			MimeType:    "image/jpeg",
+			PictureType: id3v2.PTFrontCover,
+			Description: "Cover",
+			Picture:     coverBytes,
+		})
+	}
+
+	return tag.Save()
+}
+
+func downloadFile(file File, targetDirectory string, coverCache map[string][]byte) error {
+	fileExtension := filepath.Ext(strings.SplitN(path.Base(file.url), "?", 2)[0])
+	if fileExtension == "" {
+		fileExtension = ".mp3"
+	}
+
+	var filePath string
+	var epDir string
+	var coverBytes []byte
+
+	if audiobookshelfMode {
+		safeProg := sanitizePathSegment(file.programTitle)
+		safeEp := sanitizePathSegment(file.episodeTitle)
+		progDir := filepath.Join(targetDirectory, safeProg)
+		epDir = filepath.Join(progDir, safeEp)
+		if err := os.MkdirAll(epDir, 0o775); err != nil {
+			return err
+		}
+
+		if file.coverURL != "" {
+			if cached, ok := coverCache[file.coverURL]; ok {
+				coverBytes = cached
+			} else if b, err := fetchBytes(file.coverURL); err == nil {
+				coverBytes = b
+				coverCache[file.coverURL] = b
+				_ = os.WriteFile(filepath.Join(progDir, "cover.jpg"), b, 0o664)
+			}
+			if len(coverBytes) > 0 {
+				epCover := filepath.Join(epDir, "cover.jpg")
+				if _, err := os.Stat(epCover); os.IsNotExist(err) {
+					_ = os.WriteFile(epCover, coverBytes, 0o664)
+				}
+			}
+		}
+
+		filePath = filepath.Join(epDir, safeEp+fileExtension)
+		if info, err := os.Stat(filePath); err == nil && info.Size() > 1_000_000 {
+			fmt.Printf("Skipping existing: %s\n", filePath)
+			return nil
+		}
+	} else {
+		filePath = filepath.Join(targetDirectory, file.fileName+fileExtension)
+	}
+
+	tmpPath := filePath + ".tmp"
+	out, createFileErr := os.Create(tmpPath)
 	if createFileErr != nil {
 		return createFileErr
 	}
-	defer out.Close()
 
 	httpResponse, httpErr := http.Get(file.url)
 	if httpErr != nil {
+		out.Close()
+		_ = os.Remove(tmpPath)
 		return httpErr
 	}
 	defer httpResponse.Body.Close()
 
 	if httpResponse.StatusCode != http.StatusOK {
+		out.Close()
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("Bad HTTP status: %s", httpResponse.Status)
 	}
 
-	_, copyError := io.Copy(out, httpResponse.Body)
-	if copyError != nil {
+	if _, copyError := io.Copy(out, httpResponse.Body); copyError != nil {
+		out.Close()
+		_ = os.Remove(tmpPath)
 		return copyError
 	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
 
+	if audiobookshelfMode && strings.EqualFold(fileExtension, ".mp3") {
+		if err := tagMP3(tmpPath, file, coverBytes); err != nil {
+			fmt.Printf("Warning: tagging %s failed: %v\n", filePath, err)
+		}
+	}
+
+	if err := os.Rename(tmpPath, filePath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+
+	fmt.Printf("Downloaded: %s\n", filePath)
 	return nil
 }
 
@@ -84,10 +215,17 @@ func extractDownloadUrls(items ItemsConnection) []File {
 	var files []File
 
 	for _, node := range items.Nodes {
+		coverURL := resolveCoverURL(node.ProgramSet.Image.Url1X1)
 		for _, audio := range node.Audios {
 			if audio.DownloadUrl != "" {
-				title := pickEpisodeTitle(node.Title, audio.Title)
-				files = append(files, File{url: audio.DownloadUrl, fileName: toFileName(title, node.ProgramSet.Title)})
+				epTitle := pickEpisodeTitle(node.Title, audio.Title)
+				files = append(files, File{
+					url:          audio.DownloadUrl,
+					fileName:     toFileName(epTitle, node.ProgramSet.Title),
+					programTitle: node.ProgramSet.Title,
+					episodeTitle: epTitle,
+					coverURL:     coverURL,
+				})
 			}
 		}
 	}
@@ -121,6 +259,9 @@ type ItemsConnection struct {
 		Title      string
 		ProgramSet struct {
 			Title string
+			Image struct {
+				Url1X1 string `graphql:"url1X1"`
+			}
 		}
 		Audios []struct {
 			Title       string
@@ -158,6 +299,9 @@ func getProgramUrls(queryId string) ([]File, error) {
 					title
 					programSet {
 						title
+						image {
+							url1X1
+						}
 					}
 					audios {
 						title
@@ -207,6 +351,9 @@ func getCollectionUrls(queryId string) ([]File, error) {
 					title
 					programSet {
 						title
+						image {
+							url1X1
+						}
 					}
 					audios {
 						title
@@ -250,6 +397,9 @@ func getEpisodeUrls(queryId string) ([]File, error) {
 			Title      string
 			ProgramSet struct {
 				Title string
+				Image struct {
+					Url1X1 string `graphql:"url1X1"`
+				}
 			}
 			Audios []struct {
 				Title       string
@@ -263,6 +413,9 @@ func getEpisodeUrls(queryId string) ([]File, error) {
 			title
 			programSet {
 				title
+				image {
+					url1X1
+				}
 			}
 		  	audios {
 				title
@@ -279,11 +432,18 @@ func getEpisodeUrls(queryId string) ([]File, error) {
 		return nil, err
 	}
 
+	coverURL := resolveCoverURL(response.Result.ProgramSet.Image.Url1X1)
 	var files []File
 	for _, audio := range response.Result.Audios {
 		if audio.DownloadUrl != nil && *audio.DownloadUrl != "" {
-			title := pickEpisodeTitle(response.Result.Title, audio.Title)
-			files = append(files, File{url: *audio.DownloadUrl, fileName: toFileName(title, response.Result.ProgramSet.Title)})
+			epTitle := pickEpisodeTitle(response.Result.Title, audio.Title)
+			files = append(files, File{
+				url:          *audio.DownloadUrl,
+				fileName:     toFileName(epTitle, response.Result.ProgramSet.Title),
+				programTitle: response.Result.ProgramSet.Title,
+				episodeTitle: epTitle,
+				coverURL:     coverURL,
+			})
 		}
 	}
 
@@ -323,6 +483,11 @@ func getDownloadUrls(url string) ([]File, error) {
 	}
 }
 
+func init() {
+	DownloadCmd.Flags().BoolVarP(&audiobookshelfMode, "audiobookshelf", "a", false, "Organize downloads in Audiobookshelf folders with cover.jpg and ID3 tags")
+	DownloadCmd.Flags().StringVar(&authorOverride, "author", "", "Override ID3 artist/author tag in Audiobookshelf mode")
+}
+
 var DownloadCmd = &cobra.Command{
 	Use:   "download [URL] [targetDirectory]",
 	Short: "Download all episodes of a program/collection or an individual episode in the ARD Audiothek / ARD Sounds.",
@@ -340,8 +505,9 @@ func run(url string, targetDirectory string) {
 		panic(err)
 	}
 
+	coverCache := make(map[string][]byte)
 	for _, file := range files {
-		downloadErr := downloadFile(file, targetDirectory)
+		downloadErr := downloadFile(file, targetDirectory, coverCache)
 
 		if downloadErr != nil {
 			fmt.Printf("Downloading file %s failed with error: %v\n", file.url, downloadErr)
