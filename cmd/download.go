@@ -90,7 +90,23 @@ func tagMP3(mp3Path string, file File, coverBytes []byte) error {
 
 	tag.SetDefaultEncoding(id3v2.EncodingUTF8)
 	tag.SetTitle(file.episodeTitle)
-	tag.SetAlbum(file.programTitle)
+	tag.SetAlbum(file.episodeTitle)
+
+	if file.programTitle != "" {
+		tag.DeleteFrames("TXXX")
+		tag.AddUserDefinedTextFrame(id3v2.UserDefinedTextFrame{
+			Encoding:    id3v2.EncodingUTF8,
+			Description: "SERIES",
+			Value:       file.programTitle,
+		})
+		if m := regexp.MustCompile(`(?i)Folge\s+(\d+)`).FindStringSubmatch(file.episodeTitle); m != nil {
+			tag.AddUserDefinedTextFrame(id3v2.UserDefinedTextFrame{
+				Encoding:    id3v2.EncodingUTF8,
+				Description: "SERIES-PART",
+				Value:       strings.TrimLeft(m[1], "0"),
+			})
+		}
+	}
 
 	artist := file.programTitle
 	if authorOverride != "" {
